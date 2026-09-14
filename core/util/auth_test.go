@@ -38,7 +38,9 @@ func TestAuthCreateAndRead(t *testing.T) {
 	assert.Equal("_me_sess", cookie.Name)
 	assert.Equal("/", cookie.Path)
 	assert.True(cookie.HttpOnly)
-	assert.True(cookie.Secure)
+	// tester-env overlay: CreateSession defaults to Secure=false for plain-http
+	// local testing; the services layer upgrades to Secure=true on real HTTPS.
+	assert.False(cookie.Secure)
 	assert.Equal(http.SameSiteLaxMode, cookie.SameSite)
 
 	// Decrypt cookie

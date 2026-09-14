@@ -13,9 +13,11 @@ func RequestContext() middleware.Middleware {
 		req middleware.Request,
 		next func(req middleware.Request) (middleware.Response, error),
 	) (middleware.Response, error) {
-		// Match with event operations
+		// tester-env overlay: auth ops also need the raw request so
+		// login/logout can set Secure cookies only on real HTTPS.
 		switch req.OperationID {
-		case "post-event-hit", "get-event-ping":
+		case "post-event-hit", "get-event-ping",
+			"post-auth-login", "post-auth-logout":
 			// Add the request to the context
 			req.Context = context.WithValue(req.Context, model.RequestKeyBody, req.Raw)
 		}

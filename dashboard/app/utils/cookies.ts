@@ -7,9 +7,16 @@ const LOGGED_IN_NAME = '_me_logged_in';
 // to indicate the user is logged in. This cookie allows us to check the user's
 // logged-in status without making an API request. Actual authentication for API
 // requests will still rely on the secure httpOnly cookie.
-const LOGGED_IN_COOKIE = `${LOGGED_IN_NAME}=true; Path=/; SameSite=Lax; Secure`;
+//
+// tester-env overlay: never set `Secure` here. Browsers silently drop
+// Secure cookies set over plain http, which breaks local browser testing
+// (the session cookie persists fine, but the login marker does not and the
+// UI bounces back to /login). Omit Secure locally; the `_me_sess` httpOnly
+// cookie still carries Secure on real HTTPS via the server-side helper.
+// Revert: append `; Secure` to both constants.
+const LOGGED_IN_COOKIE = `${LOGGED_IN_NAME}=true; Path=/; SameSite=Lax`;
 
-const EXPIRE_LOGGED_IN = `${LOGGED_IN_NAME}=; Max-Age=0; Path=/; SameSite=Lax; Secure`;
+const EXPIRE_LOGGED_IN = `${LOGGED_IN_NAME}=; Max-Age=0; Path=/; SameSite=Lax`;
 
 const hasSession = () =>
 	document.cookie

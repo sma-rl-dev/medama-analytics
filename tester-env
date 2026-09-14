@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# Medama Analytics - Tester Environment CLI.
+# Lives at the fork submodule root as `tester-env`.
+#
+# Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+# Commands: deploy, seed, verify, reset, stop, logs, status
+set -euo pipefail
+
+RUN_ID="default"
+PORT="18182"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TESTER_ENV_PROJECT="${TESTER_ENV_PROJECT:-tester-env}"
+TESTER_ENV_APP="${TESTER_ENV_APP:-medama-analytics}"
+TESTER_ENV_SCENARIO="${TESTER_ENV_SCENARIO:-manual}"
+
+# Deterministic default credentials created by migrations on first boot.
+ADMIN_USER="admin"
+ADMIN_PASSWORD="CHANGE_ME_ON_FIRST_LOGIN"
+
+refresh_names() {
+    local suffix=""
+    if [[ "${RUN_ID}" != "default" ]]; then
+        suffix="-${RUN_ID}"
+    fi
+    CONTAINER_NAME="tester-env-medama-analytics${suffix}"
+    # IMAGE_TAG set by scripts/rl-env to a content-addressed tag so identical
+    # (baseline, patch-set) combos share an image. Manual invocations get :dev.
+    IMAGE_NAME="${IMAGE_TAG:-tester-env-medama-analytics:dev}"
+    DATA_VOLUME="medama-analytics-data${suffix}"
+}
+
+wait_for_http() {
+    local i
+    for i in $(seq 1 60); do
+        if curl -fs -o /dev/null "http://localhost:${PORT}/" 2>/dev/null; then
+            return 0
+        fi
+        sleep 2
+    done
+    echo "Timed out waiting for http://localhost:${PORT}/" >&2
+    return 1
+}
+
+cmd_deploy() {
+    echo "==> Building Docker image ${IMAGE_NAME} from editable source..."
+    docker build \
+        --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+        --label "tester-env.app=${TESTER_ENV_APP}" \
+        --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+        -t "${IMAGE_NAME}" \
+        "${SCRIPT_DIR}"
+
+    if docker ps -a --format "{{.Names}}" | grep -qx "${CONTAINER_NAME}"; then
+        echo "==> Removing existing container ${CONTAINER_NAME}..."
+        docker stop "${CONTAINER_NAME}" 2>/dev/null || true
+        docker rm "${CONTAINER_NAME}" 2>/dev/null || true
+    fi
+
+    echo "==> Starting container on port ${PORT}..."
+    docker volume create \
+        --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+        --label "tester-env.app=${TESTER_ENV_APP}" \
+        --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+        --label "tester-env.run_id=${TESTER_ENV_RUN_ID:-${RUN_ID}}" \
+        "${DATA_VOLUME}" >/dev/null
+    docker run -d --name "${CONTAINER_NAME}" \
+        --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+        --label "tester-env.app=${TESTER_ENV_APP}" \
+        --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+        --label "tester-env.run_id=${TESTER_ENV_RUN_ID:-${RUN_ID}}" \
+        -p "${PORT}:8080" \
+        -v "${DATA_VOLUME}:/app/data" \
+        -e PORT=8080 \
+        "${IMAGE_NAME}"
+
+    echo "==> Waiting for app to respond..."
+    wait_for_http
+
+    echo "==> Checking default admin login..."
+    local code
+    code="$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+        "http://localhost:${PORT}/api/auth/login" \
+        -H 'Content-Type: application/json' \
+        -d "{\"username\":\"${ADMIN_USER}\",\"password\":\"${ADMIN_PASSWORD}\"}")"
+    if [[ "${code}" != "200" ]]; then
+        echo "FAIL: login returned HTTP ${code}, expected 200" >&2
+        return 1
+    fi
+
+    echo "==> Deployment complete. App running at http://localhost:${PORT}"
+    echo "==> Login: ${ADMIN_USER} / ${ADMIN_PASSWORD} (use localhost or HTTPS)"
+}
+
+# Deterministic acceptance seed (seed-engineer owned).
+#
+# Theme: small SaaS marketing site ("Acme Store") with one day of fresh
+# traffic, plus one quiet staging site for empty/non-empty contrast.
+# All events are ingested at seed time, so timestamps always fall inside
+# the dashboard default time window (fresh timestamps REQUIRED).
+SEED_SITE_LIVE="acme-store.example.com"
+SEED_SITE_QUIET="blog-staging.example.com"
+SEED_EXPECTED_VISITORS="6"
+SEED_EXPECTED_PAGEVIEWS="6"
+
+UA_CHROME_WIN="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+UA_SAFARI_MAC="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+UA_CHROME_ANDROID="Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+UA_SAFARI_IPHONE="Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+
+# Log in and print a temp cookie-jar path. Caller removes the jar.
+seed_login() {
+    local jar code
+    jar="$(mktemp)"
+    code="$(curl -s -c "${jar}" -o /dev/null -w "%{http_code}" -X POST \
+        "http://localhost:${PORT}/api/auth/login" \
+        -H 'Content-Type: application/json' \
+        -d "{\"username\":\"${ADMIN_USER}\",\"password\":\"${ADMIN_PASSWORD}\"}")"
+    if [[ "${code}" != "200" ]]; then
+        echo "FAIL: seed login returned HTTP ${code}, expected 200" >&2
+        rm -f "${jar}"
+        return 1
+    fi
+    echo "${jar}"
+}
+
+seed_hit() {
+    local body="$1" ua="$2" lang="$3" code
+    code="$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+        "http://localhost:${PORT}/api/event/hit" \
+        -H 'Content-Type: application/json' \
+        -H "User-Agent: ${ua}" \
+        -H "Accept-Language: ${lang}" \
+        -d "${body}")"
+    if [[ "${code}" != "204" ]]; then
+        echo "FAIL: event hit returned HTTP ${code}, expected 204 (body: ${body})" >&2
+        return 1
+    fi
+}
+
+cmd_seed() {
+    echo "==> Seeding deterministic analytics data..."
+    local jar
+    jar="$(seed_login)" || return 1
+
+    # Idempotent-ish: drop seed sites first so re-seeding after reset
+    # (or over a previous seed) yields identical logical state.
+    for site in "${SEED_SITE_LIVE}" "${SEED_SITE_QUIET}"; do
+        curl -s -b "${jar}" -o /dev/null -X DELETE \
+            "http://localhost:${PORT}/api/websites/${site}" || true
+    done
+
+    local code
+    for site in "${SEED_SITE_LIVE}" "${SEED_SITE_QUIET}"; do
+        code="$(curl -s -b "${jar}" -o /dev/null -w "%{http_code}" -X POST \
+            "http://localhost:${PORT}/api/websites" \
+            -H 'Content-Type: application/json' \
+            -d "{\"hostname\":\"${site}\"}")"
+        if [[ "${code}" != "201" ]]; then
+            echo "FAIL: create website ${site} returned HTTP ${code}, expected 201" >&2
+            rm -f "${jar}"
+            return 1
+        fi
+    done
+    echo "==> Websites: ${SEED_SITE_LIVE}, ${SEED_SITE_QUIET}"
+
+    # Six unique visitors (p=true) across 3 pages / 3 referrer groups /
+    # 2 browsers / 4 OS / 2 device classes / 4 countries.
+    local H="https://${SEED_SITE_LIVE}"
+    seed_hit "{\"b\":\"seed-01\",\"e\":\"load\",\"u\":\"${H}/\",\"r\":\"https://www.google.com/\",\"p\":true,\"q\":true,\"t\":\"America/New_York\"}" "${UA_CHROME_WIN}" "en-US,en;q=0.9" || { rm -f "${jar}"; return 1; }
+    seed_hit "{\"b\":\"seed-02\",\"e\":\"load\",\"u\":\"${H}/pricing?utm_source=newsletter&utm_medium=email&utm_campaign=launch\",\"r\":\"https://www.google.com/\",\"p\":true,\"q\":true,\"t\":\"America/New_York\"}" "${UA_CHROME_WIN}" "en-US,en;q=0.9" || { rm -f "${jar}"; return 1; }
+    seed_hit "{\"b\":\"seed-03\",\"e\":\"load\",\"u\":\"${H}/pricing\",\"r\":\"https://news.ycombinator.com/\",\"p\":true,\"q\":true,\"t\":\"Europe/Berlin\"}" "${UA_SAFARI_MAC}" "de-DE,de;q=0.9" || { rm -f "${jar}"; return 1; }
+    seed_hit "{\"b\":\"seed-04\",\"e\":\"load\",\"u\":\"${H}/blog/launch\",\"r\":\"https://news.ycombinator.com/\",\"p\":true,\"q\":true,\"t\":\"Europe/Berlin\"}" "${UA_SAFARI_MAC}" "de-DE,de;q=0.9" || { rm -f "${jar}"; return 1; }
+    seed_hit "{\"b\":\"seed-05\",\"e\":\"load\",\"u\":\"${H}/\",\"r\":\"\",\"p\":true,\"q\":true,\"t\":\"Asia/Singapore\"}" "${UA_CHROME_ANDROID}" "en-US,en;q=0.9" || { rm -f "${jar}"; return 1; }
+    seed_hit "{\"b\":\"seed-06\",\"e\":\"load\",\"u\":\"${H}/blog/launch\",\"r\":\"\",\"p\":true,\"q\":true,\"t\":\"Europe/Paris\"}" "${UA_SAFARI_IPHONE}" "fr-FR,fr;q=0.9" || { rm -f "${jar}"; return 1; }
+    # One 45s visit duration on the pricing page.
+    seed_hit '{"b":"seed-02","e":"unload","m":45000}' "${UA_CHROME_WIN}" "en-US,en;q=0.9" || { rm -f "${jar}"; return 1; }
+
+    rm -f "${jar}"
+    # Allow the embedded DB to flush ingested events before verify runs.
+    sleep 3
+    echo "==> Seed complete: ${SEED_SITE_LIVE} (6 visitors / 6 pageviews), ${SEED_SITE_QUIET} (empty)."
+}
+
+cmd_verify() {
+    echo "==> Verifying deployment..."
+    local code jar summary pages
+    code="$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:${PORT}/")"
+    [[ "${code}" == "200" ]] || {
+        echo "FAIL: landing page returned HTTP ${code}, expected 200" >&2
+        return 1
+    }
+    jar="$(seed_login)" || return 1
+
+    # Seeded websites present: live site with traffic + quiet staging site.
+    local sites
+    sites="$(curl -s -b "${jar}" "http://localhost:${PORT}/api/websites")"
+    echo "${sites}" | python3 -c "
+import json, sys
+sites = json.load(sys.stdin)
+names = {s['hostname'] for s in sites}
+assert '${SEED_SITE_LIVE}' in names, f'live site missing: {names}'
+assert '${SEED_SITE_QUIET}' in names, f'quiet site missing: {names}'
+" || { rm -f "${jar}"; return 1; }
+
+    # Live site has the seeded traffic; quiet site is empty.
+    summary="$(curl -s -b "${jar}" "http://localhost:${PORT}/api/website/${SEED_SITE_LIVE}/summary")"
+    echo "${summary}" | python3 -c "
+import json, sys
+s = json.load(sys.stdin)['current']
+assert s['visitors'] == ${SEED_EXPECTED_VISITORS}, s
+assert s['pageviews'] == ${SEED_EXPECTED_PAGEVIEWS}, s
+" || { echo "FAIL: live-site summary mismatch: ${summary}" >&2; rm -f "${jar}"; return 1; }
+    summary="$(curl -s -b "${jar}" "http://localhost:${PORT}/api/website/${SEED_SITE_QUIET}/summary")"
+    echo "${summary}" | python3 -c "
+import json, sys
+s = json.load(sys.stdin)['current']
+assert s['visitors'] == 0 and s['pageviews'] == 0, s
+" || { echo "FAIL: quiet-site summary mismatch: ${summary}" >&2; rm -f "${jar}"; return 1; }
+
+    # Seeded pages visible via page stats (/, /pricing, /blog/launch).
+    pages="$(curl -s -b "${jar}" "http://localhost:${PORT}/api/website/${SEED_SITE_LIVE}/pages?summary=true")"
+    echo "${pages}" | python3 -c "
+import json, sys
+paths = {p['path'] for p in json.load(sys.stdin)}
+assert {'/', '/pricing', '/blog/launch'} <= paths, paths
+" || { echo "FAIL: page paths mismatch: ${pages}" >&2; rm -f "${jar}"; return 1; }
+
+    rm -f "${jar}"
+    echo "==> Verify OK: landing 200, login 200, ${SEED_SITE_LIVE} ${SEED_EXPECTED_VISITORS}v/${SEED_EXPECTED_PAGEVIEWS}pv + 3 pages, ${SEED_SITE_QUIET} empty."
+}
+
+cmd_reset() {
+    echo "==> Resetting environment..."
+    docker stop "${CONTAINER_NAME}" 2>/dev/null || true
+    docker rm "${CONTAINER_NAME}" 2>/dev/null || true
+    docker volume rm "${DATA_VOLUME}" 2>/dev/null || true
+    echo "==> Reset complete. Run 'deploy' to start fresh."
+}
+
+cmd_stop() {
+    echo "==> Stopping container..."
+    docker stop "${CONTAINER_NAME}" 2>/dev/null || true
+    echo "==> Stopped."
+}
+
+cmd_logs() {
+    docker logs "${CONTAINER_NAME}" 2>/dev/null || echo "Container not running."
+}
+
+cmd_status() {
+    if docker ps --filter "name=${CONTAINER_NAME}" --format "{{.Names}}" | grep -q "${CONTAINER_NAME}"; then
+        echo "Status: RUNNING"
+        echo "URL: http://localhost:${PORT}"
+        echo "Container: ${CONTAINER_NAME}"
+    else
+        echo "Status: NOT RUNNING"
+    fi
+}
+
+cmd_help() {
+    cat <<EOF
+Medama Analytics - Tester Environment CLI
+
+Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+
+Commands:
+    deploy    Build image from source, start container, check admin login
+    seed      Seed deterministic demo traffic (idempotent; run after deploy on fresh volume)
+    verify    Check landing 200, login 200, seeded sites + traffic (6v/6pv, 3 pages, empty staging)
+   reset     Stop container, remove container and data volume
+   stop      Stop container (preserves data)
+   logs      Show container logs
+   status    Show container status
+   help      Show this help message
+
+Options:
+  --run-id <id>   Isolate container and volume names for parallel runs.
+                  Default: default
+  --port <port>   Host port to bind to container port 8080.
+                  Default: 18182
+
+Credentials: admin / CHANGE_ME_ON_FIRST_LOGIN (must use localhost or HTTPS)
+EOF
+}
+
+main() {
+    local cmd="${1:-help}"
+    shift || true
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --run-id) RUN_ID="${2:?--run-id requires a value}"; shift 2 ;;
+            --port) PORT="${2:?--port requires a value}"; shift 2 ;;
+            --help|-h) cmd_help; exit 0 ;;
+            *) echo "Unknown option: $1"; cmd_help; exit 1 ;;
+        esac
+    done
+
+    refresh_names
+
+    case "${cmd}" in
+        deploy) cmd_deploy ;;
+        seed) cmd_seed ;;
+        verify) cmd_verify ;;
+        reset) cmd_reset ;;
+        stop) cmd_stop ;;
+        logs) cmd_logs ;;
+        status) cmd_status ;;
+        help|--help|-h) cmd_help ;;
+        *) echo "Unknown command: ${cmd}"; cmd_help; exit 1 ;;
+    esac
+}
+
+main "$@"

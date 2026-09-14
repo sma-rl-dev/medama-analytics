@@ -163,11 +163,14 @@ func (a *AuthService) CreateSession(ctx context.Context, userID string) (*http.C
 	sessionID := sessionIDType.String()
 
 	// Create session cookie.
+	// tester-env overlay: default Secure=false so local plain-http browser
+	// testing works; PostAuthLogin upgrades to Secure=true on real HTTPS
+	// requests via testerEnvSecureCookie. Revert: set Secure: true here.
 	cookie := &http.Cookie{
 		Name:     model.SessionCookieName,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   true,
+		Secure:   false,
 		SameSite: http.SameSiteLaxMode,
 	}
 
