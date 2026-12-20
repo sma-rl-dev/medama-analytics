@@ -99,6 +99,7 @@ cmd_deploy() {
 # the dashboard default time window (fresh timestamps REQUIRED).
 SEED_SITE_LIVE="acme-store.example.com"
 SEED_SITE_QUIET="blog-staging.example.com"
+SEED_SITE_MULTIPAGE="multipage-referrer.example.com"
 SEED_EXPECTED_VISITORS="6"
 SEED_EXPECTED_PAGEVIEWS="6"
 
@@ -144,13 +145,13 @@ cmd_seed() {
 
     # Idempotent-ish: drop seed sites first so re-seeding after reset
     # (or over a previous seed) yields identical logical state.
-    for site in "${SEED_SITE_LIVE}" "${SEED_SITE_QUIET}"; do
+    for site in "${SEED_SITE_LIVE}" "${SEED_SITE_QUIET}" "${SEED_SITE_MULTIPAGE}"; do
         curl -s -b "${jar}" -o /dev/null -X DELETE \
             "http://localhost:${PORT}/api/websites/${site}" || true
     done
 
     local code
-    for site in "${SEED_SITE_LIVE}" "${SEED_SITE_QUIET}"; do
+    for site in "${SEED_SITE_LIVE}" "${SEED_SITE_QUIET}" "${SEED_SITE_MULTIPAGE}"; do
         code="$(curl -s -b "${jar}" -o /dev/null -w "%{http_code}" -X POST \
             "http://localhost:${PORT}/api/websites" \
             -H 'Content-Type: application/json' \
@@ -161,7 +162,7 @@ cmd_seed() {
             return 1
         fi
     done
-    echo "==> Websites: ${SEED_SITE_LIVE}, ${SEED_SITE_QUIET}"
+    echo "==> Websites: ${SEED_SITE_LIVE}, ${SEED_SITE_QUIET}, ${SEED_SITE_MULTIPAGE}"
 
     # Six unique visitors (p=true) across 3 pages / 3 referrer groups /
     # 2 browsers / 4 OS / 2 device classes / 4 countries.
@@ -175,10 +176,16 @@ cmd_seed() {
     # One 45s visit duration on the pricing page.
     seed_hit '{"b":"seed-02","e":"unload","m":45000}' "${UA_CHROME_WIN}" "en-US,en;q=0.9" || { rm -f "${jar}"; return 1; }
 
+    # Isolated multipage-referrer site: one visitor (p=true only on the first
+    # load; BID does not deduplicate) landing from Google then viewing /pricing.
+    local M="https://${SEED_SITE_MULTIPAGE}"
+    seed_hit "{\"b\":\"mp-01\",\"e\":\"load\",\"u\":\"${M}/\",\"r\":\"https://www.google.com/\",\"p\":true,\"q\":true,\"t\":\"America/New_York\"}" "${UA_CHROME_WIN}" "en-US" || { rm -f "${jar}"; return 1; }
+    seed_hit "{\"b\":\"mp-01\",\"e\":\"load\",\"u\":\"${M}/pricing\",\"r\":\"https://www.google.com/\",\"p\":false,\"q\":true,\"t\":\"America/New_York\"}" "${UA_CHROME_WIN}" "en-US" || { rm -f "${jar}"; return 1; }
+
     rm -f "${jar}"
     # Allow the embedded DB to flush ingested events before verify runs.
     sleep 3
-    echo "==> Seed complete: ${SEED_SITE_LIVE} (6 visitors / 6 pageviews), ${SEED_SITE_QUIET} (empty)."
+    echo "==> Seed complete: ${SEED_SITE_LIVE} (6 visitors / 6 pageviews), ${SEED_SITE_QUIET} (empty), ${SEED_SITE_MULTIPAGE} (1 visitor / 2 pageviews)."
 }
 
 cmd_verify() {
@@ -200,6 +207,7 @@ sites = json.load(sys.stdin)
 names = {s['hostname'] for s in sites}
 assert '${SEED_SITE_LIVE}' in names, f'live site missing: {names}'
 assert '${SEED_SITE_QUIET}' in names, f'quiet site missing: {names}'
+assert '${SEED_SITE_MULTIPAGE}' in names, f'multipage site missing: {names}'
 " || { rm -f "${jar}"; return 1; }
 
     # Live site has the seeded traffic; quiet site is empty.
@@ -225,8 +233,36 @@ paths = {p['path'] for p in json.load(sys.stdin)}
 assert {'/', '/pricing', '/blog/launch'} <= paths, paths
 " || { echo "FAIL: page paths mismatch: ${pages}" >&2; rm -f "${jar}"; return 1; }
 
+    # Multipage referrer site: totals stay variant-independent (no referrer
+    # count assertion here; the referrers-unique-visitors mutant changes that).
+    summary="$(curl -s -b "${jar}" "http://localhost:${PORT}/api/website/${SEED_SITE_MULTIPAGE}/summary")"
+    echo "${summary}" | python3 -c "
+import json, sys
+s = json.load(sys.stdin)['current']
+assert s['visitors'] == 1 and s['pageviews'] == 2, s
+" || { echo "FAIL: multipage-site summary mismatch: ${summary}" >&2; rm -f "${jar}"; return 1; }
+    pages="$(curl -s -b "${jar}" "http://localhost:${PORT}/api/website/${SEED_SITE_MULTIPAGE}/pages?summary=true")"
+    echo "${pages}" | python3 -c "
+import json, sys
+rows = {p['path']: p for p in json.load(sys.stdin)}
+assert set(rows) == {'/', '/pricing'}, rows
+assert rows['/']['visitors'] == 1 and rows['/pricing']['visitors'] == 1, rows
+" || { echo "FAIL: multipage-site pages mismatch: ${pages}" >&2; rm -f "${jar}"; return 1; }
+    referrers="$(curl -s -b "${jar}" "http://localhost:${PORT}/api/website/${SEED_SITE_MULTIPAGE}/referrers?summary=true&grouped=true")"
+    echo "${referrers}" | python3 -c "
+import json, sys
+rows = json.load(sys.stdin)
+assert rows == [{'referrer': 'Google', 'visitors': 1, 'visitors_percentage': 1.0}], rows
+" || { echo "FAIL: multipage-site grouped referrers mismatch: ${referrers}" >&2; rm -f "${jar}"; return 1; }
+    referrers="$(curl -s -b "${jar}" "http://localhost:${PORT}/api/website/${SEED_SITE_MULTIPAGE}/referrers?summary=true&grouped=false")"
+    echo "${referrers}" | python3 -c "
+import json, sys
+rows = json.load(sys.stdin)
+assert len(rows) == 1 and rows[0]['visitors'] == 1, rows
+" || { echo "FAIL: multipage-site expanded referrers mismatch: ${referrers}" >&2; rm -f "${jar}"; return 1; }
+
     rm -f "${jar}"
-    echo "==> Verify OK: landing 200, login 200, ${SEED_SITE_LIVE} ${SEED_EXPECTED_VISITORS}v/${SEED_EXPECTED_PAGEVIEWS}pv + 3 pages, ${SEED_SITE_QUIET} empty."
+    echo "==> Verify OK: landing 200, login 200, ${SEED_SITE_LIVE} ${SEED_EXPECTED_VISITORS}v/${SEED_EXPECTED_PAGEVIEWS}pv + 3 pages, ${SEED_SITE_QUIET} empty, ${SEED_SITE_MULTIPAGE} 1v/2pv + Google 1v/100%."
 }
 
 cmd_reset() {

@@ -53,6 +53,7 @@ Deterministic acceptance seed (fresh relative timestamps, always inside the dash
 
 - `acme-store.example.com`: 6 visitors / 6 pageviews across 3 pages (`/`, `/pricing`, `/blog/launch`), 3 referrer groups (Direct/Google/HN), Chrome/Safari, DE/US/FR/SG; one 45s unload duration on `/pricing`.
 - `blog-staging.example.com`: empty (empty/non-empty contrast for scenarios).
+- `multipage-referrer.example.com`: 1 visitor / 2 pageviews — two fresh load events (`b=mp-01`, Google referrer, `America/New_York`, Chrome/Windows, `en-US`): `/` with `p=true,q=true` then `/pricing` with `p=false,q=true` (BID does not deduplicate; second page must not be `p=true`). Grouped referrers: Google 1 visitor / 100% on baseline.
 
 Re-seed is idempotent (drops seed sites first). Reset -> deploy -> seed -> verify passes deterministically (2 cycles verified + `--run-id` isolation check on port 18183).
 
@@ -70,7 +71,7 @@ Stops and removes the container plus the named data volume (does NOT remove the 
 ./tester-env verify
 ```
 
-Checks: landing 200, login 200, both seeded sites present, live site 6v/6pv + 3 pages, quiet site 0/0.
+Checks: landing 200, login 200, all three seeded sites present, live site 6v/6pv + 3 pages, quiet site 0/0, multipage site 1v/2pv + / and /pricing + Google 1v/100%. Referrer counts are not variant-safe: the fail variant of medama-analytics-referrers-unique-visitors-001 intentionally makes hand-written API verify fail; its expected verdict comes from the browser oracle.
 
 Browser smoke PASS (2026-09-14): login over plain http completes; Home shows `acme-store.example.com` "6 visitors in the last 24 hours" + `blog-staging.example.com` "0 visitors in the last 24 hours"; live dashboard 6 Visitors / 6 Page Views / 45s / 0% Bounce; quiet dashboard 0/0/N/A/0%. Add/delete website workflow verified (`smoke-test.example.com`, toast "Successfully deleted website"), seed restored to 2 cards.
 
